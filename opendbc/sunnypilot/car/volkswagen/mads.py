@@ -22,6 +22,10 @@ class MadsCarState(MadsCarStateBase):
     super().__init__(CP, CP_SP)
     self.tolerance_counter = TOLERANCE_MAX
     self.prev_cruise_available = False
+    # raw driver assistance (Travel Assist) button, and whether it may engage like Set (MADS switched off)
+    self.fas_button = False
+    self.fas_button_prev = False
+    self.travel_assist_engage = False
 
   def update_mads(self, ret: structs.CarState, can_parser_pt: CANParser, hca_status) -> None:
 
@@ -52,6 +56,8 @@ class MadsCarState(MadsCarStateBase):
 
     # driver assistance button
     driver_assistance_button = bool(can_parser_pt.vl["SMLS_01"]["FAS_Taster"])
+    self.fas_button_prev = self.fas_button
+    self.fas_button = driver_assistance_button
     
     # set button to disable MADS if user cancels while cruise not enabled
     # or use driver assistance button

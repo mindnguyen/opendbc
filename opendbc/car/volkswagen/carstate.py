@@ -44,6 +44,9 @@ class CarState(CarStateBase, MadsCarState):
         # Enable OP long on falling edge of enable buttons
         if b.type in (ButtonType.setCruise, ButtonType.resumeCruise) and not b.pressed:
           return True
+      # MADS switched off: the Travel Assist button engages like Set, on its falling edge (the panda does the same)
+      if self.travel_assist_engage and self.fas_button_prev and not self.fas_button:
+        return True
     return False
 
   def create_button_events(self, pt_cp, buttons):

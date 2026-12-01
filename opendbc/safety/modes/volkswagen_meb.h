@@ -66,6 +66,14 @@
   {MSG_MEB_DISTANCE_01, 0, 64, .check_relay = true},  \
 
 
+// Travel Assist button as an engage button while MADS is switched off:
+// - openpilot longitudinal: enter controls on its falling edge, like Set/Resume
+// - stock ACC: openpilot may send one Set press for a short time after the driver pressed the button
+#define VW_MEB_FAS_SET_WINDOW_US 1000000U
+static bool volkswagen_meb_fas_button_prev = false;
+static bool volkswagen_meb_fas_set_pending = false;
+static uint32_t volkswagen_meb_fas_press_ts = 0U;
+
 static uint32_t volkswagen_meb_compute_crc(const CANPacket_t *msg) {
   int len = GET_LEN(msg);
 
@@ -198,6 +206,9 @@ static safety_config volkswagen_meb_init(uint16_t param) {
 
   volkswagen_common_init();
   volkswagen_stock_aeb = false;
+  volkswagen_meb_fas_button_prev = false;
+  volkswagen_meb_fas_set_pending = false;
+  volkswagen_meb_fas_press_ts = 0U;
 
   volkswagen_alt_crc_variant_1 = GET_FLAG(param, FLAG_VOLKSWAGEN_ALT_CRC_VARIANT_1);
 
@@ -295,6 +306,12 @@ static void volkswagen_meb_rx_hook(const CANPacket_t *msg) {
       if (!acc_main_on) {
         controls_allowed = false;
       }
+
+      // the Set window after a Travel Assist button press ends by itself
+      if (volkswagen_meb_fas_set_pending &&
+          (safety_get_ts_elapsed(microsecond_timer_get(), volkswagen_meb_fas_press_ts) >= VW_MEB_FAS_SET_WINDOW_US)) {
+        volkswagen_meb_fas_set_pending = false;
+      }
     }
 
     // update cruise buttons
@@ -332,6 +349,18 @@ static void volkswagen_meb_rx_hook(const CANPacket_t *msg) {
     if (msg->addr == MSG_SMLS_01) {
       bool fas_button = GET_BIT(msg, 27U) && !GET_BIT(msg, 28U);
       mads_button_press = fas_button ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
+
+      // MADS switched off: the button engages like Set
+      if (!m_mads_state.system_enabled) {
+        if (fas_button && !volkswagen_meb_fas_button_prev) {
+          volkswagen_meb_fas_set_pending = true;
+          volkswagen_meb_fas_press_ts = microsecond_timer_get();
+        }
+        if (volkswagen_longitudinal && volkswagen_meb_fas_button_prev && !fas_button) {
+          controls_allowed = acc_main_on;
+        }
+      }
+      volkswagen_meb_fas_button_prev = fas_button;
     }
 
     // update accel pedal
@@ -429,7 +458,11 @@ static bool volkswagen_meb_tx_hook(const CANPacket_t *msg) {
   // This avoids unintended engagements while still allowing resume spam
   if ((msg->addr == MSG_GRA_ACC_01) && !controls_allowed) {
     // disallow resume and set: bits 16 and 19
-    if ((msg->data[2] & 0x9U) != 0U) {
+    // exception: Set only, shortly after the driver pressed the Travel Assist button, with MADS switched off and main cruise on
+    bool fas_set_allowed = volkswagen_meb_fas_set_pending && !m_mads_state.system_enabled && !volkswagen_longitudinal && acc_main_on &&
+                           (safety_get_ts_elapsed(microsecond_timer_get(), volkswagen_meb_fas_press_ts) < VW_MEB_FAS_SET_WINDOW_US) &&
+                           ((msg->data[2] & 0x8U) == 0U);
+    if (((msg->data[2] & 0x9U) != 0U) && !fas_set_allowed) {
       tx = false;
     }
   }

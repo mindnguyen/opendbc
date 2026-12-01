@@ -422,6 +422,63 @@ class TestVolkswagenMebStockSafety(TestVolkswagenMebSafetyBase):
     self.safety.set_controls_allowed(1)
     self.assertTrue(self._tx(self._button_msg(resume=1)))
 
+  def _travel_assist_press(self, mads=False, main_switch=True):
+    self.safety.set_mads_params(mads, False, False)
+    self.safety.set_timer(5_000_000)
+    self._rx(self._tsk_status_msg(False, main_switch=main_switch))
+    self.safety.set_controls_allowed(0)
+    self._rx(self._smls_msg(True))
+
+  def test_travel_assist_button_allows_one_set(self):
+    # MADS switched off: after the driver pressed the Travel Assist button, openpilot may send Set (not Resume)
+    self.safety.set_mads_params(False, False, False)
+    self._rx(self._tsk_status_msg(False, main_switch=True))
+    self.assertFalse(self._tx(self._button_msg(_set=1)))
+    self._travel_assist_press()
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertTrue(self._tx(self._button_msg(_set=1)))
+    self.assertFalse(self._tx(self._button_msg(resume=1)))
+    self.assertFalse(self._tx(self._button_msg(_set=1, resume=1)))
+    # still fine after the release, within the window
+    self._rx(self._smls_msg(False))
+    self.safety.set_timer(5_000_000 + 900_000)
+    self.assertTrue(self._tx(self._button_msg(_set=1)))
+
+  def test_travel_assist_set_window_ends(self):
+    self._travel_assist_press()
+    self.safety.set_timer(5_000_000 + 1_000_000)
+    self.assertFalse(self._tx(self._button_msg(_set=1)))
+    # and stays closed once the car state has been seen after the window, also when the timer wraps around
+    self._rx(self._tsk_status_msg(False, main_switch=True))
+    self.safety.set_timer(5_000_000)
+    self.assertFalse(self._tx(self._button_msg(_set=1)))
+
+  def test_travel_assist_set_needs_mads_off(self):
+    self._travel_assist_press(mads=True)
+    self.assertFalse(self._tx(self._button_msg(_set=1)))
+
+  def test_travel_assist_set_needs_main_cruise(self):
+    self._travel_assist_press(main_switch=False)
+    self.assertFalse(self._tx(self._button_msg(_set=1)))
+
+  def test_travel_assist_set_needs_valid_button_frame(self):
+    self.safety.set_mads_params(False, False, False)
+    self.safety.set_timer(5_000_000)
+    self._rx(self._tsk_status_msg(False, main_switch=True))
+    self._rx(self._smls_msg(True, fault=True))
+    self.assertFalse(self._tx(self._button_msg(_set=1)))
+    self._rx(self._smls_msg(True, bus=2))
+    self.assertFalse(self._tx(self._button_msg(_set=1)))
+
+  def test_travel_assist_button_alone_does_not_allow_controls(self):
+    self._travel_assist_press()
+    self._rx(self._smls_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    # the car's ACC engaging is what allows controls
+    self._rx(self._tsk_status_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+
 
 class TestVolkswagenMebGen2StockSafety(TestVolkswagenMebStockSafety):
   DBC = "vw_meb_2024_generated"
@@ -449,6 +506,40 @@ class TestVolkswagenMebLongSafety(TestVolkswagenMebSafetyBase):
 
   ACCEL_OVERRIDE = 0
   INACTIVE_ACCEL = 3.01
+
+  def test_travel_assist_button_enables_like_set(self):
+    # MADS switched off: falling edge of the Travel Assist button enters controls, with main cruise on
+    self.safety.set_mads_params(False, False, False)
+    self._rx(self._tsk_status_msg(False, main_switch=True))
+    self._rx(self._smls_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._rx(self._smls_msg(False))
+    self.assertTrue(self.safety.get_controls_allowed())
+    # cancel and main switch off still exit
+    self._rx(self._button_msg(cancel=1, bus=0))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_travel_assist_button_needs_main_cruise(self):
+    self.safety.set_mads_params(False, False, False)
+    self._rx(self._tsk_status_msg(False, main_switch=False))
+    self._rx(self._smls_msg(True))
+    self._rx(self._smls_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_travel_assist_button_with_mads_on_is_mads_only(self):
+    self.safety.set_mads_params(True, False, False)
+    self._rx(self._tsk_status_msg(False, main_switch=True))
+    self._rx(self._smls_msg(True))
+    self._rx(self._smls_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+  def test_travel_assist_button_fault_frame_does_not_enable(self):
+    self.safety.set_mads_params(False, False, False)
+    self._rx(self._tsk_status_msg(False, main_switch=True))
+    self._rx(self._smls_msg(True, fault=True))
+    self._rx(self._smls_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
 
   def test_radar_1hz_rx_check(self):
     checked_messages = ("LH_EPS_03", "Motor_14", "GRA_ACC_01", "QFK_01", "ESP_21", "Motor_51", "ESC_51")

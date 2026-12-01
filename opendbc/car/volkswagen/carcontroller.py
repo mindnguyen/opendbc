@@ -10,6 +10,7 @@ from opendbc.car.volkswagen.values import CanBus, CarControllerParams, Volkswage
 from opendbc.car.volkswagen.mebutils import LongControlJerk, LongControlLimit
 
 from opendbc.sunnypilot.car.volkswagen.icbm import IntelligentCruiseButtonManagementInterface
+from opendbc.sunnypilot.car.volkswagen.travel_assist_engage import TravelAssistEngage, create_set_press
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -63,6 +64,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.long_jerk_control = LongControlJerk(dt=(DT_CTRL * self.CCP.ACC_CONTROL_STEP)) if self.CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO) else None
     self.long_limit_control = LongControlLimit(dt=(DT_CTRL * self.CCP.ACC_CONTROL_STEP)) if self.CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO) else None
     self.gra_acc_counter_last = None
+    self.travel_assist_engage = TravelAssistEngage()
     self.hca_mitigation = HCAMitigation(self.CCP)
     self.klr_counter_last = None
     self.lead_distance_bars_last = None
@@ -297,6 +299,11 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
     # **** Stock ACC Button Controls **************************************** #
 
+    # Travel Assist button engages like Set while MADS is switched off (MQB Evo)
+    CS.travel_assist_engage = bool(self.CP.flags & VolkswagenFlags.MQB_EVO) and not CC_SP.mads.available
+    travel_assist_set = self.travel_assist_engage.update(self.frame * DT_CTRL, CS.fas_button, CS.travel_assist_engage and self.CP.pcmCruise,
+                                                         CS.out.cruiseState.available, CS.out.cruiseState.enabled)
+
     gra_send_ready = CS.gra_stock_values["COUNTER"] != self.gra_acc_counter_last
     if gra_send_ready:
       bus_send = self.CAN.pt if self.CP.flags & VolkswagenFlags.PQ else self.CAN.ext
@@ -304,6 +311,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
         if CC.cruiseControl.cancel or CC.cruiseControl.resume:
           can_sends.append(self.CCS.create_acc_buttons_control(self.packer_pt, bus_send, CS.gra_stock_values,
                                                                cancel=CC.cruiseControl.cancel, resume=CC.cruiseControl.resume))
+        elif travel_assist_set:
+          can_sends.append(create_set_press(self.packer_pt, bus_send, CS.gra_stock_values))
         else: # Intelligent Cruise Button Management
           can_sends.extend(IntelligentCruiseButtonManagementInterface.update(self, CC_SP, CS, self.packer_pt, self.frame, bus_send))
 
