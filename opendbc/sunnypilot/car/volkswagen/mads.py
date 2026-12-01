@@ -21,6 +21,7 @@ class MadsCarState(MadsCarStateBase):
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP):
     super().__init__(CP, CP_SP)
     self.tolerance_counter = TOLERANCE_MAX
+    self.prev_cruise_available = False
 
   def update_mads(self, ret: structs.CarState, can_parser_pt: CANParser, hca_status) -> None:
 
@@ -54,7 +55,10 @@ class MadsCarState(MadsCarStateBase):
     
     # set button to disable MADS if user cancels while cruise not enabled
     # or use driver assistance button
-    self.lkas_button = (steering_enabled and user_disable and cruise_standby) or driver_assistance_button
+    # The main cruise button only counts as a cancel while main cruise is on. Pressed with main cruise off it
+    # switches cruise on, and that must not take away steering started with the driver assistance button.
+    self.lkas_button = (steering_enabled and user_disable and cruise_standby and self.prev_cruise_available) or driver_assistance_button
+    self.prev_cruise_available = ret.cruiseState.available
     
     # translate into lkas button event for MADS disable
     if self.prev_lkas_button != self.lkas_button:
