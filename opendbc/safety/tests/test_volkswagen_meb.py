@@ -217,7 +217,7 @@ class TestVolkswagenMebSafetyBase(common.CarSafetyTest, common.CurvatureSteering
     self.assertFalse(results[-1])
     # valid frames recover
     self.__class__.cnt_smls += 1
-    for n in range(common.MAX_WRONG_COUNTERS + 1):
+    for _ in range(common.MAX_WRONG_COUNTERS + 1):
       self._rx(self._smls_msg(False))
     self.assertTrue(self._rx(self._smls_msg(False)))
 
@@ -300,6 +300,7 @@ class TestVolkswagenMebSafetyBase(common.CarSafetyTest, common.CurvatureSteering
 
   def test_smls_1hz_rx_check(self):
     checked_messages = ("LH_EPS_03", "Motor_14", "GRA_ACC_01", "QFK_01", "ESP_21", "Motor_51", "ESC_51")
+
     def feed(smls, counter=0):
       for name in checked_messages:
         self.assertTrue(self._rx(self.packer.make_can_msg_safety(name, 0, {})))
@@ -477,6 +478,13 @@ class TestVolkswagenMebStockSafety(TestVolkswagenMebSafetyBase):
 
   def test_travel_assist_set_needs_main_cruise(self):
     self._travel_assist_press(main_switch=False)
+    self.assertFalse(self._tx(self._button_msg(_set=1)))
+
+  def test_travel_assist_set_closes_when_mads_is_switched_on(self):
+    # the press was taken with MADS off; MADS switched on before the Set goes out: no Set
+    self._travel_assist_press()
+    self.assertTrue(self._tx(self._button_msg(_set=1)))
+    self.safety.set_mads_params(True, False, False)
     self.assertFalse(self._tx(self._button_msg(_set=1)))
 
   def test_travel_assist_set_needs_valid_button_frame(self):
@@ -683,6 +691,9 @@ class TestVolkswagenMebLongSafety(TestVolkswagenMebSafetyBase):
       self.assertFalse(self._tx(common.make_msg(2, address, length)))
     self.assertTrue(self._tx(common.make_msg(0, MSG_DIAGNOSTIC, dat=bytes.fromhex("02 3E 80 00 00 00 00 00"))))
     self.assertFalse(self._tx(common.make_msg(0, MSG_DIAGNOSTIC)))
+    # tester present only: nothing may follow it in the frame
+    self.assertFalse(self._tx(common.make_msg(0, MSG_DIAGNOSTIC, dat=bytes.fromhex("02 3E 80 00 01 00 00 00"))))
+    self.assertFalse(self._tx(common.make_msg(0, MSG_DIAGNOSTIC, dat=bytes.fromhex("02 3E 80 00 00 00 00 01"))))
 
   def test_hold_type_safety_check(self):
     for controls_allowed in (True, False):

@@ -362,10 +362,11 @@ static bool volkswagen_meb_tx_hook(const CANPacket_t *msg) {
 
   // Stock ACC: permit cancel but never set or resume while controls are off.
   // Teramont X fork exception: Set only (no Resume), shortly after the driver pressed the Function button,
-  // with MADS switched off and main cruise on
+  // with MADS switched off and main cruise on. Stock ACC only: with openpilot longitudinal GRA_ACC_01 is not
+  // in the TX list, so it never gets here
   if ((msg->addr == MSG_GRA_ACC_01) && !safety.controls_allowed && ((msg->data[2] & 0x9U) != 0U)) {
     bool fas_set_allowed = safety.volkswagen_meb_fas_set_pending && !safety.m_mads_state.system_enabled &&
-                           !safety_setup.volkswagen_longitudinal && safety.acc_main_on &&
+                           safety.acc_main_on &&
                            (safety_get_ts_elapsed(safety_ts, safety.volkswagen_meb_fas_press_ts) < VOLKSWAGEN_MEB_FAS_SET_WINDOW_US) &&
                            ((msg->data[2] & 0x8U) == 0U);
     if (!fas_set_allowed) {
