@@ -37,6 +37,7 @@ class CarState(CarStateBase, MadsCarState):
     self.hca_status_fluct_counter = 0
     self.hca_status_fluctuation_frames = deque()
     self.travel_assist_available = False
+    self.is_metric = False
 
   def update_button_enable(self, buttonEvents: list[structs.CarState.ButtonEvent]):
     if not self.CP.pcmCruise:
@@ -140,6 +141,7 @@ class CarState(CarStateBase, MadsCarState):
 
     # Shared logic
     ret.vEgoCluster = pt_cp.vl["Kombi_01"]["KBI_angez_Geschw"] * CV.KPH_TO_MS
+    self.is_metric = not pt_cp.vl["Kombi_01"]["KBI_MFA_v_Einheit_01"]
 
     self.parse_mlb_mqb_steering_state(ret, ret_ic, pt_cp)
 
