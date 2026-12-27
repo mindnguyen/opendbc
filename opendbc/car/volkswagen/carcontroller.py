@@ -8,7 +8,6 @@ from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.volkswagen import mebcan, mlbcan, mqbcan, pqcan
 from opendbc.car.volkswagen.values import CanBus, CarControllerParams, VolkswagenFlags
 from opendbc.car.volkswagen.mebutils import LongControlJerk, LongControlLimit
-
 from opendbc.sunnypilot.car.volkswagen.icbm import IntelligentCruiseButtonManagementInterface
 from opendbc.sunnypilot.car.volkswagen.travel_assist_engage import TravelAssistEngage, create_set_press
 
@@ -143,6 +142,15 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
         self.apply_torque_last = apply_torque
         can_sends.append(self.CCS.create_steering_control(self.packer_pt, self.CAN.pt, apply_torque, hca_enabled))
 
+        if self.CP.flags & VolkswagenFlags.STOCK_HCA_PRESENT:
+          # Pacify VW Emergency Assist driver inactivity detection by changing its view of driver steering input torque
+          # to the greatest of actual driver input or 2x openpilot's output (1x openpilot output is not enough to
+          # consistently reset inactivity detection on straight level roads). See commaai/openpilot#23274 for background.
+          ea_simulated_torque = float(np.clip(apply_torque * 2, -self.CCP.STEER_MAX, self.CCP.STEER_MAX))
+          if abs(CS.out.steeringTorque) > abs(ea_simulated_torque):
+            ea_simulated_torque = CS.out.steeringTorque
+          can_sends.append(mqbcan.create_eps_update(self.packer_pt, self.CAN.cam, CS.eps_stock_values, ea_simulated_torque))
+
     # Emergency Assist mitigation
     if self.CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO):
       if self.CP.flags & VolkswagenFlags.STOCK_KLR_PRESENT:
@@ -155,15 +163,6 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
           can_sends.append(mebcan.create_capacitive_wheel_touch(self.packer_pt, self.CAN.cam, lat_active, CS.klr_stock_values))
           can_sends.append(mebcan.create_capacitive_wheel_touch(self.packer_pt, self.CAN.pt, lat_active, CS.klr_stock_values))
         self.klr_counter_last = CS.klr_stock_values["COUNTER"]
-    else:
-      if self.CP.flags & VolkswagenFlags.STOCK_HCA_PRESENT:
-        # Pacify VW Emergency Assist driver inactivity detection by changing its view of driver steering input torque
-        # to the greatest of actual driver input or 2x openpilot's output (1x openpilot output is not enough to
-        # consistently reset inactivity detection on straight level roads). See commaai/openpilot#23274 for background.
-        ea_simulated_torque = float(np.clip(apply_torque * 2, -self.CCP.STEER_MAX, self.CCP.STEER_MAX))
-        if abs(CS.out.steeringTorque) > abs(ea_simulated_torque):
-          ea_simulated_torque = CS.out.steeringTorque
-        can_sends.append(self.CCS.create_eps_update(self.packer_pt, self.CAN.cam, CS.eps_stock_values, ea_simulated_torque))
 
     # **** Blinker Controls ************************************************** #
     # "Wechselblinken" has to be allowed in assistance blinker functions in gateway
@@ -283,7 +282,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
         acc_hud_event = self.CCS.get_acc_hud_event(acc_hud_status, CS.esp_hold_confirmation, sl_predicative_active, CS.speed_limit_predicative_type, sl_active)
           
         can_sends.append(self.CCS.create_acc_hud_control(self.packer_pt, self.CAN.pt, acc_hud_status, hud_control.setSpeed * CV.MS_TO_KPH,
-                                                         hud_control.leadVisible, hud_control.leadDistanceBars, show_distance_bars,  # 1..5, one cluster bar per following distance
+                                                         # leadDistanceBars is 1..5, one cluster bar per following distance
+                                                         hud_control.leadVisible, hud_control.leadDistanceBars, show_distance_bars,
                                                          CS.esp_hold_confirmation, distance, gap, fcw_alert, acc_hud_event, speed_limit))
 
       else:
@@ -305,16 +305,18 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
                                                          CS.out.cruiseState.available, CS.out.cruiseState.enabled)
 
     gra_send_ready = CS.gra_stock_values["COUNTER"] != self.gra_acc_counter_last
-    if gra_send_ready:
+    if self.CP.pcmCruise:
       bus_send = self.CAN.pt if self.CP.flags & VolkswagenFlags.PQ else self.CAN.ext
-      if self.CP.pcmCruise:
-        if CC.cruiseControl.cancel or CC.cruiseControl.resume:
-          can_sends.append(self.CCS.create_acc_buttons_control(self.packer_pt, bus_send, CS.gra_stock_values,
-                                                               cancel=CC.cruiseControl.cancel, resume=CC.cruiseControl.resume))
-        elif travel_assist_set:
-          can_sends.append(create_set_press(self.packer_pt, bus_send, CS.gra_stock_values))
-        else: # Intelligent Cruise Button Management
-          can_sends.extend(IntelligentCruiseButtonManagementInterface.update(self, CC_SP, CS, self.packer_pt, self.frame, bus_send))
+      stock_button = CC.cruiseControl.cancel or CC.cruiseControl.resume
+      if gra_send_ready and stock_button:
+        can_sends.append(self.CCS.create_acc_buttons_control(self.packer_pt, bus_send, CS.gra_stock_values,
+                                                             cancel=CC.cruiseControl.cancel, resume=CC.cruiseControl.resume))
+      elif gra_send_ready and travel_assist_set:
+        # Teramont X fork: one Set press after the driver pressed the Function button (MADS switched off)
+        can_sends.append(create_set_press(self.packer_pt, bus_send, CS.gra_stock_values))
+
+      if stock_button or not travel_assist_set:
+        can_sends.extend(self.update_icbm(CS, CC, CC_SP, self.packer_pt, bus_send, self.frame, gra_send_ready))
 
     new_actuators = actuators.as_builder()
     new_actuators.torque = self.apply_torque_last / self.CCP.STEER_MAX

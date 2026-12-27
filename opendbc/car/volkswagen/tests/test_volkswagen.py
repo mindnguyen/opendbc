@@ -1,14 +1,17 @@
 import random
 import re
 import unittest
+from unittest.mock import call, patch
 
-from opendbc.can import CANPacker
-from opendbc.car import Bus, DT_CTRL
+from opendbc.can import CANPacker, CANParser
+from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.structs import CarParams
+from opendbc.car.volkswagen import mebcan, pqcan
 from opendbc.car.volkswagen.carcontroller import HCAMitigation
 from opendbc.car.volkswagen.interface import CarInterface
-from opendbc.car.volkswagen.values import CAR, DBC, CarControllerParams as CCP, FW_QUERY_CONFIG, VolkswagenFlags, WMI
+from opendbc.car.volkswagen.values import CAR, DBC, CarControllerParams as CCP, VolkswagenFlags, WMI, match_fw_to_car_fuzzy
 from opendbc.car.volkswagen.fingerprints import FW_VERSIONS
+from opendbc.sunnypilot.car.volkswagen import mqbcan_ext
 
 Ecu = CarParams.Ecu
 
@@ -30,6 +33,50 @@ class TestVolkswagenHCAMitigation(unittest.TestCase):
         should_nudge = actuator_value != 0 and frame == self.STUCK_TORQUE_FRAMES
         expected_torque = actuator_value - (1, -1)[actuator_value < 0] if should_nudge else actuator_value
         assert hca_mitigation.update(actuator_value, actuator_value) == expected_torque, f"{frame=}"
+
+
+class TestVolkswagenTorqueController(unittest.TestCase):
+  def test_steering_and_emergency_assist_cadence(self):
+    platform = CAR.VOLKSWAGEN_GOLF_MK7
+    for stock_hca in (False, True):
+      for lat_active in (False, True):
+        for direction in (-1, 1):
+          with self.subTest(stock_hca=stock_hca, lat_active=lat_active, direction=direction):
+            fingerprint = {bus: {} for bus in range(4)}
+            if stock_hca:
+              fingerprint[2][0x126] = 8  # Stock HCA_01 enables Emergency Assist mitigation
+            cp = CarInterface.get_params(platform, fingerprint, [], False, False, False)
+            cp_sp = CarInterface.get_params_sp(cp, platform, fingerprint, [], False, False, False)
+            cp_ic = CarInterface.get_params_ic(cp, platform, fingerprint, [], False, False, False)
+            ci = CarInterface(cp, cp_sp, cp_ic)
+            cc = structs.CarControl(latActive=lat_active)
+            cc.actuators.torque = direction * 0.5
+            cc = cc.as_reader()
+            cc_sp, cc_ic = structs.CarControlSP(), structs.CarControlIC()
+            eps_parser = CANParser(DBC[platform][Bus.pt], [("LH_EPS_03", 0)], ci.CC.CAN.cam)
+
+            for frame in range(100):
+              now_nanos = int(frame * DT_CTRL * 1e9)
+              ci.update([])
+              # Exercise both simulated torque and larger real driver input.
+              ci.CS.out.steeringTorque = direction * (250 if frame >= 50 else 0)
+              ci.CS.eps_stock_values["COUNTER"] = (frame // ci.CC.CCP.STEER_STEP) % 16
+              actuators, sends = ci.apply(cc, cc_sp, cc_ic, now_nanos)
+              steer_frame = frame % ci.CC.CCP.STEER_STEP == 0
+              hca = [msg for msg in sends if msg[0] == 0x126 and msg[2] == ci.CC.CAN.pt]
+              eps = [msg for msg in sends if msg[0] == 0x9F and msg[2] == ci.CC.CAN.cam]
+              self.assertEqual(len(hca), int(steer_frame))
+              self.assertEqual(len(eps), int(steer_frame and stock_hca))
+              if not lat_active:
+                self.assertEqual(actuators.torqueOutputCan, 0)
+              if eps:
+                eps_parser.update([(now_nanos, eps)])
+                simulated = min(abs(actuators.torqueOutputCan * 2), ci.CC.CCP.STEER_MAX)
+                expected = max(simulated, abs(ci.CS.out.steeringTorque))
+                self.assertEqual(eps_parser.vl["LH_EPS_03"]["COUNTER"], ci.CS.eps_stock_values["COUNTER"])
+                self.assertEqual(eps_parser.vl["LH_EPS_03"]["EPS_Lenkmoment"], expected)
+                if expected:
+                  self.assertEqual(eps_parser.vl["LH_EPS_03"]["EPS_VZ_Lenkmoment"], int(direction < 0))
 
 
 class TestVolkswagenStandstillSignals(unittest.TestCase):
@@ -65,7 +112,102 @@ class TestVolkswagenStandstillSignals(unittest.TestCase):
       self.assertEqual(ci.CS.esp_standstill, bool(standstill))
 
 
+class TestVolkswagenCruiseButtonManagement(unittest.TestCase):
+  def test_fork_platforms_use_single_button_frame_on_existing_bus(self):
+    for platform, legacy_can in ((CAR.CUPRA_BORN_MK1, mebcan), (CAR.VOLKSWAGEN_ID3_MK2, mebcan),
+                                 (CAR.VOLKSWAGEN_GOLF_MK8, mebcan), (CAR.VOLKSWAGEN_CADDY_MK3, pqcan)):
+      with self.subTest(platform=platform):
+        ci, packer = TestVolkswagenStandstillSignals.make_interface(platform)
+        cs, controller = ci.CS, ci.CC
+        cc, cc_sp = structs.CarControl(), structs.CarControlSP()
+        cc_sp.intelligentCruiseButtonManagement.sendButton = structs.IntelligentCruiseButtonManagement.SendButtonState.increase
+        cs.gra_stock_values = {"COUNTER": 5}
+        cs.out.cruiseState.enabled = True
+        bus = controller.CAN.pt if platform == CAR.VOLKSWAGEN_CADDY_MK3 else controller.CAN.ext
+
+        with patch.object(legacy_can, "create_acc_buttons_control", return_value=(0x12B, b"", bus)) as button:
+          assert not controller.update_icbm(cs, cc, cc_sp, packer, bus, 21, False)
+          assert len(controller.update_icbm(cs, cc, cc_sp, packer, bus, 21, True)) == 1
+          assert not controller.update_icbm(cs, cc, cc_sp, packer, bus, 22, False)
+          cs.out.cruiseState.enabled = False
+          assert not controller.update_icbm(cs, cc, cc_sp, packer, bus, 45, True)
+          button.assert_called_once_with(packer, bus, cs.gra_stock_values, up=True, down=False)
+
+  def test_teramont_x_steps_with_the_tips(self):
+    # Teramont X fork: RES/SET do not step the set speed on this car, the +/- tips do. A tap is held for three fresh
+    # stock counters (~90 ms), then nothing until 250 ms after its start
+    ci, packer = TestVolkswagenStandstillSignals.make_interface(CAR.VOLKSWAGEN_TERAMONT_X_MK1)
+    cs, controller = ci.CS, ci.CC
+    cc, cc_sp = structs.CarControl(), structs.CarControlSP()
+    cc_sp.intelligentCruiseButtonManagement.sendButton = structs.IntelligentCruiseButtonManagement.SendButtonState.decrease
+    cs.gra_stock_values = {"COUNTER": 5, "GRA_Hauptschalter": 1, "GRA_Typ_Hauptschalter": 0, "GRA_Codierung": 2,
+                           "GRA_Tip_Stufe_2": 0, "GRA_ButtonTypeInfo": 1}
+    cs.out.cruiseState.enabled = True
+    bus = controller.CAN.ext
+
+    sent = {frame: controller.update_icbm(cs, cc, cc_sp, packer, bus, frame, frame % 3 == 0) for frame in range(21, 50)}
+    self.assertEqual([frame for frame, msgs in sent.items() if msgs], [21, 24, 27, 48])
+
+    addr, dat, msg_bus = sent[21][0]
+    self.assertEqual((addr, msg_bus), (0x12B, bus))
+    sigs = packer.dbc.addr_to_msg[0x12B].sigs
+    raw = {name: sigs[name].get_raw_value(bytearray(dat)) for name in ("GRA_Tip_Hoch", "GRA_Tip_Runter", "GRA_Tip_Setzen",
+                                                                       "GRA_Tip_Wiederaufnahme", "GRA_Abbrechen", "COUNTER")}
+    self.assertEqual(raw, {"GRA_Tip_Hoch": 0, "GRA_Tip_Runter": 1, "GRA_Tip_Setzen": 0, "GRA_Tip_Wiederaufnahme": 0,
+                           "GRA_Abbrechen": 0, "COUNTER": 6})
+
+    # nothing while the car's cruise is not engaged, or while openpilot sends cancel/resume itself
+    cs.out.cruiseState.enabled = False
+    self.assertFalse(controller.update_icbm(cs, cc, cc_sp, packer, bus, 300, True))
+    cs.out.cruiseState.enabled = True
+    cc.cruiseControl.cancel = True
+    self.assertFalse(controller.update_icbm(cs, cc, cc_sp, packer, bus, 600, True))
+
+  def test_coarse_mqb_burst_uses_fine_button_and_stops_on_cancel(self):
+    ci, packer = TestVolkswagenStandstillSignals.make_interface(CAR.VOLKSWAGEN_GOLF_MK7)
+    cs, controller = ci.CS, ci.CC
+    cc, cc_sp = structs.CarControl(), structs.CarControlSP()
+    request = cc_sp.intelligentCruiseButtonManagement
+    request.sendButton = structs.IntelligentCruiseButtonManagement.SendButtonState.increase
+    request.vTarget = 86
+    cs.is_metric = True
+    cs.out.cruiseState.enabled = True
+    cs.out.cruiseState.speedCluster = 83 / 3.6
+    cs.gra_stock_values = {"COUNTER": 15}
+    bus = controller.CAN.ext
+
+    with patch.object(mqbcan_ext, "create_acc_button_press", return_value=(0x12B, b"", bus)) as button:
+      assert len(controller.update_icbm(cs, cc, cc_sp, packer, bus, 21, True)) == 1
+      assert len(controller.update_icbm(cs, cc, cc_sp, packer, bus, 22, False)) == 1
+      cc.cruiseControl.cancel = True
+      assert not controller.update_icbm(cs, cc, cc_sp, packer, bus, 23, False)
+      assert not controller.update_icbm(cs, cc, cc_sp, packer, bus, 24, False)
+      assert button.call_args_list == [
+        call(packer, bus, {"COUNTER": 15}, "GRA_Tip_Wiederaufnahme"),
+        call(packer, bus, {"COUNTER": 16}, "GRA_Tip_Wiederaufnahme"),
+      ]
+
+
 class TestVolkswagenPlatformConfigs(unittest.TestCase):
+  def test_kombi_01_is_mqb_evo_only_on_shared_meb_path(self):
+    packer = CANPacker(DBC[CAR.VOLKSWAGEN_GOLF_MK8][Bus.pt])
+    kombi = packer.make_can_msg("Kombi_01", 0, {"KBI_angez_Geschw": 64})
+    for platform in (CAR.VOLKSWAGEN_ID3_MK1, CAR.VOLKSWAGEN_ID3_MK2, CAR.VOLKSWAGEN_GOLF_MK8, CAR.AUDI_A3_MK4):
+      for present in (False, True):
+        with self.subTest(platform=platform, present=present):
+          fingerprint = {bus: {} for bus in range(4)}
+          if present:
+            fingerprint[0][0x30B] = 8
+          cp = CarInterface.get_params(platform, fingerprint, [], False, False, False)
+          cp_sp = CarInterface.get_params_sp(cp, platform, fingerprint, [], False, False, False)
+          cp_ic = CarInterface.get_params_ic(cp, platform, fingerprint, [], False, False, False)
+          ci = CarInterface(cp, cp_sp, cp_ic)
+          ci.update([])  # Register the signals used by CarState.
+          cs, _, _ = ci.update([(1, [kombi] if present else [])])
+          expected = present and platform in (CAR.VOLKSWAGEN_GOLF_MK8, CAR.AUDI_A3_MK4)
+          self.assertEqual(bool(cp.flags & VolkswagenFlags.KOMBI_PRESENT), expected)
+          self.assertAlmostEqual(cs.vEgoCluster, 64 / 3.6 if expected else cs.vEgo, places=5)
+
   def test_flag_values_are_unique(self):
     values = [flag.value for flag in VolkswagenFlags.__members__.values()]
     self.assertEqual(len(values), len(set(values)))
@@ -134,7 +276,7 @@ class TestVolkswagenPlatformConfigs(unittest.TestCase):
                         (not p.config.model_years or model_year in p.config.model_years)):
                       expected_matches.add(p)
 
-                live_fws = {(0x757, None): [radar_fw]}
-                matches = FW_QUERY_CONFIG.match_fw_to_car_fuzzy(live_fws, vin, FW_VERSIONS)
+                live_fws = {(0x757, None): {radar_fw}}
+                matches = match_fw_to_car_fuzzy(live_fws, vin, FW_VERSIONS)
 
                 assert expected_matches == matches, "Bad match"
