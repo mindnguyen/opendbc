@@ -273,7 +273,8 @@ static void volkswagen_meb_rx_hook(const CANPacket_t *msg) {
     safety.volkswagen_meb_fas_button_prev = fas_button;
   }
 
-  if (msg_matches(msg, MSG_AWV_03, 2U) && safety_setup.volkswagen_longitudinal) {
+  // only in the RX checks with openpilot longitudinal and the radar, so no longitudinal check needed here
+  if (msg_matches(msg, MSG_AWV_03, 2U)) {
     safety.volkswagen_stock_aeb = GET_BIT(msg, 65U);
   }
 }
