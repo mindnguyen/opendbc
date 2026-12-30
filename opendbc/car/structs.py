@@ -216,3 +216,5 @@ class CarParamsIC:
 @auto_dataclass
 class CarStateSP:
   speedLimit: float = auto_field()
+  leftBlinkerLamp: bool = auto_field()
+  rightBlinkerLamp: bool = auto_field()
